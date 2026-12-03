@@ -12,6 +12,7 @@ def test_batch_continues_after_expected_failure(tmp_path, monkeypatch, capsys, f
     monkeypatch.setattr(pipeline, "require_apple_silicon", lambda: None)
     monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
     monkeypatch.setattr(pipeline, "disk_gate", lambda **kwargs: 10)
+    monkeypatch.setattr(pipeline, "probe_audio_duration", lambda audio: 612.661)
     monkeypatch.setattr(pipeline, "extract_audio", lambda source, target: target.write_bytes(b"audio"))
     first, second = tmp_path / "first.mp4", tmp_path / "second.mp4"
     first.write_bytes(b"first")
@@ -60,6 +61,7 @@ def test_batch_preserves_every_named_input(tmp_path, monkeypatch, capsys, revers
     monkeypatch.setattr(pipeline, "require_apple_silicon", lambda: None)
     monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
     monkeypatch.setattr(pipeline, "disk_gate", lambda **kwargs: 10)
+    monkeypatch.setattr(pipeline, "probe_audio_duration", lambda audio: 612.661)
     monkeypatch.setattr(pipeline, "extract_audio", lambda source, target: target.write_bytes(b"normalized"))
     video, audio = tmp_path / "talk.mp4", tmp_path / "talk.audio.m4a"
     video.write_bytes(b"ORIGINAL VIDEO")
@@ -92,6 +94,7 @@ def test_missing_named_input_does_not_block_a_safe_completed_source(tmp_path, mo
     monkeypatch.setattr(pipeline, "require_apple_silicon", lambda: None)
     monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
     monkeypatch.setattr(pipeline, "disk_gate", lambda **kwargs: 10)
+    monkeypatch.setattr(pipeline, "probe_audio_duration", lambda audio: 612.661)
     monkeypatch.setattr(pipeline, "extract_audio", lambda source, target: target.write_bytes(b"audio"))
 
     def run(audio, *, out_dir, base, **kwargs):

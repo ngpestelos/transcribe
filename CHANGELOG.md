@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject generated timestamps beyond normalized audio duration plus a documented 100 ms allowance before publishing outputs or completion (#16).
+
 ## [0.1.4] - 20261011
 
 ### Changed

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -25,6 +26,7 @@ from transcribe.md import (
 DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "en"
 MIN_FREE_GB = 5.0
+TIMESTAMP_TOLERANCE_SECONDS = 0.100
 OUTPUT_SUFFIXES = ("md", "srt", "vtt", "txt", "tsv", "json")
 
 
@@ -152,7 +154,23 @@ def output_lock(path: Path, source: Path) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def validate_backend_outputs(stage: Path) -> None:
+def probe_audio_duration(audio: Path) -> float:
+    """Read the duration of the normalized audio actually sent to Whisper."""
+    try:
+        result = subprocess.run(
+            [require_bin("ffprobe"), "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", str(audio)],
+            check=True, capture_output=True, text=True,
+        )
+        duration = float(result.stdout.strip())
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise TranscribeError(f"Cannot determine normalized audio duration: {audio}") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise TranscribeError(f"Invalid normalized audio duration: {duration!r} ({audio})")
+    return duration
+
+
+def validate_backend_outputs(stage: Path, duration: float) -> None:
     """Check promised UTF-8 formats before any final output is replaced."""
     contents = {}
     for suffix in ("json", "srt", "vtt", "txt", "tsv"):
@@ -166,6 +184,15 @@ def validate_backend_outputs(stage: Path) -> None:
     except ValueError as exc:
         raise TranscriptValidationError(f"Invalid JSON from mlx_whisper: {exc}") from exc
     validate_transcript(data)
+    def check_endpoint(endpoint: float, label: str) -> None:
+        if endpoint > duration + TIMESTAMP_TOLERANCE_SECONDS:
+            raise TranscribeError(
+                f"{label} endpoint {endpoint:.3f}s exceeds normalized audio duration "
+                f"{duration:.3f}s (tolerance {TIMESTAMP_TOLERANCE_SECONDS:.3f}s)"
+            )
+
+    for index, segment in enumerate(data["segments"]):
+        check_endpoint(segment["end"], f"JSON segment {index}")
     has_speech = any(segment["text"].strip() for segment in data["segments"])
     if has_speech and (not contents["srt"].strip() or not contents["txt"].strip()):
         raise TranscribeError("Incomplete caption or text output from mlx_whisper")
@@ -180,7 +207,8 @@ def validate_backend_outputs(stage: Path) -> None:
             raise TranscribeError("Invalid caption timestamp from mlx_whisper") from exc
         return ((hours * 60 + minutes) * 60 + seconds) * 1000 + milliseconds
 
-    def captions(content: str, indexed: bool) -> None:
+    def captions(content: str, indexed: bool, label: str) -> None:
+        cue_index = 0
         seen_cue = False
         has_payload = False
         for block in re.split(r"\n\s*\n", content.strip()):
@@ -197,6 +225,8 @@ def validate_backend_outputs(stage: Path) -> None:
                 times = lines[offset].split(" --> ")
                 if len(times) != 2 or caption_time(times[1]) < caption_time(times[0]):
                     raise TranscribeError("Invalid caption timing from mlx_whisper")
+                cue_index += 1
+                check_endpoint(caption_time(times[1]) / 1000, f"{label} cue {cue_index}")
                 seen_cue = True
                 lines = lines[offset + 1:]
             # Paragraphs inside multiline speech continue the preceding cue.
@@ -204,18 +234,18 @@ def validate_backend_outputs(stage: Path) -> None:
         if has_speech and not has_payload:
             raise TranscribeError("Incomplete caption speech output from mlx_whisper")
 
-    captions(contents["srt"], indexed=True)
+    captions(contents["srt"], indexed=True, label="SRT")
     vtt = contents["vtt"].splitlines()
     if not vtt or vtt[0].strip() != "WEBVTT":
         raise TranscribeError("Invalid VTT output from mlx_whisper")
-    captions("\n".join(vtt[1:]), indexed=False)
+    captions("\n".join(vtt[1:]), indexed=False, label="VTT")
     # mlx-whisper prints literal text, rather than CSV-escaped fields.
     rows = [line.split("\t", 2) for line in contents["tsv"].splitlines()]
     if not rows or rows[0] != ["start", "end", "text"]:
         raise TranscribeError("Invalid TSV header from mlx_whisper")
     seen_row = False
     has_tsv_payload = False
-    for row in rows[1:]:
+    for row_index, row in enumerate(rows[1:], start=2):
         if row == [""]:
             continue
         if len(row) == 1 and seen_row:
@@ -230,6 +260,7 @@ def validate_backend_outputs(stage: Path) -> None:
             valid = False
         if not valid:
             raise TranscribeError("Invalid TSV row from mlx_whisper")
+        check_endpoint(int(row[1]) / 1000, f"TSV row {row_index}")
         seen_row = True
         has_tsv_payload |= bool(row[2].strip())
     if has_speech and not has_tsv_payload:
@@ -485,11 +516,12 @@ def transcribe_file(
                 stage = Path(tmp)
                 audio = stage / "audio.m4a"
                 extract_audio(source, audio)
+                duration = probe_audio_duration(audio)
                 run_mlx_whisper(
                     audio, out_dir=stage, base="result", model=model,
                     language=language, initial_prompt=initial_prompt,
                 )
-                validate_backend_outputs(stage)
+                validate_backend_outputs(stage, duration)
                 write_markdown_from_json(
                     stage / "result.json", stage / "result.md",
                     source_name=source.name, model=model,

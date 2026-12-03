@@ -41,6 +41,7 @@ def backend(monkeypatch):
     monkeypatch.setattr(pipeline, "require_apple_silicon", lambda: None)
     monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
     monkeypatch.setattr(pipeline, "disk_gate", lambda **kwargs: 10)
+    monkeypatch.setattr(pipeline, "probe_audio_duration", lambda audio: 612.661)
     monkeypatch.setattr(
         pipeline, "extract_audio", lambda source, target: target.write_bytes(b"normalized")
     )
@@ -410,6 +411,7 @@ def test_caption_review_blockers_cannot_publish(tmp_path, backend, monkeypatch, 
 
 def test_writer_multiline_quotes_blank_cues_long_hours_and_equal_times(tmp_path, backend, monkeypatch):
     source = source_file(tmp_path)
+    monkeypatch.setattr(pipeline, "probe_audio_duration", lambda audio: 360001.0)
     text = '"Hello 世界"\nSecond line\n\nEnd'
     data = {"segments": [
         {"start": 0, "end": 0, "text": ""},
@@ -444,3 +446,99 @@ def test_null_duration_uses_segment_fallback_in_pipeline(tmp_path, backend, monk
     monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
     assert not pipeline.transcribe_file(source).skipped
     assert "00:00:01" in (tmp_path / "talk.md").read_text()
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("suffix,content,label", [
+    ("json", json.dumps({"segments": [{"start": 611.740, "end": 641.720, "text": "Thank you."}]}), "JSON segment 0"),
+    ("srt", "1\n00:10:11,740 --> 00:10:41,720\nThank you.\n\n", "SRT cue 1"),
+    ("vtt", "WEBVTT\n\n10:11.740 --> 10:41.720\nThank you.\n\n", "VTT cue 1"),
+    ("tsv", "start\tend\ttext\n611740\t641720\tThank you.\n", "TSV row 2"),
+])
+def test_overrun_never_publishes(tmp_path, backend, monkeypatch, capsys, prior, suffix, content, label):
+    from transcribe import cli
+    source = source_file(tmp_path)
+    if prior:
+        pipeline.transcribe_file(source, keep_audio=True)
+    (tmp_path / "talk.lock").touch(exist_ok=True)
+    before = output_bytes(tmp_path)
+
+    def run(audio, *, out_dir, base, **kwargs):
+        backend[0](audio, out_dir=out_dir, base=base, **kwargs)
+        (out_dir / f"{base}.{suffix}").write_text(content)
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
+    assert cli.main([str(source), *(["--force"] if prior else [])]) == 1
+    captured = capsys.readouterr()
+    assert "done:" not in captured.out
+    for expected in (label, "641.720s", "612.661s", "0.100s"):
+        assert expected in captured.err
+    assert source.read_bytes() == b"original recording"
+    assert output_bytes(tmp_path) == before
+
+
+@pytest.mark.parametrize("endpoint,passes", [(611.040, True), (612.661, True), (612.761, True), (612.762, False)])
+def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint, passes):
+    source = source_file(tmp_path)
+    milliseconds = round(endpoint * 1000)
+    minutes, remainder = divmod(milliseconds, 60000)
+    seconds, millis = divmod(remainder, 1000)
+    stamp = f"00:{minutes:02}:{seconds:02}.{millis:03}"
+
+    def run(audio, *, out_dir, base, **kwargs):
+        for suffix, content in {
+            "json": json.dumps({"segments": [{"start": 611, "end": endpoint, "text": "Thank you."}]}),
+            "srt": f"1\n00:10:11,000 --> {stamp.replace('.', ',')}\nThank you.\n\n",
+            "vtt": f"WEBVTT\n\n00:10:11.000 --> {stamp}\nThank you.\n\n",
+            "txt": "Thank you.\n", "tsv": f"start\tend\ttext\n611000\t{milliseconds}\tThank you.\n",
+        }.items():
+            (out_dir / f"{base}.{suffix}").write_text(content)
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
+    if passes:
+        pipeline.transcribe_file(source)
+        assert outputs_exist(tmp_path, "talk")
+        assert json.loads((tmp_path / "talk.json").read_text())["segments"][0]["end"] == endpoint
+    else:
+        with pytest.raises(TranscribeError, match="endpoint"):
+            pipeline.transcribe_file(source)
+        assert not (tmp_path / "talk.complete.json").exists()
+
+
+@pytest.mark.parametrize("output", ["", "N/A", "nan", "inf", "0", "-1", "612.661\n"])
+def test_probe_audio_duration(tmp_path, monkeypatch, output):
+    monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
+    def run(cmd, **kwargs):
+        assert cmd[-1] == str(tmp_path / "audio.m4a")
+        assert cmd[cmd.index("-select_streams") + 1] == "a:0"
+        return subprocess.CompletedProcess(cmd, 0, stdout=output)
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    if output == "612.661\n":
+        assert pipeline.probe_audio_duration(tmp_path / "audio.m4a") == 612.661
+    else:
+        with pytest.raises(TranscribeError, match="duration"):
+            pipeline.probe_audio_duration(tmp_path / "audio.m4a")
+
+
+@pytest.mark.parametrize("prior", [False, True])
+def test_probe_failure_preserves_outputs_before_inference(tmp_path, backend, monkeypatch, prior):
+    source = source_file(tmp_path)
+    if prior:
+        pipeline.transcribe_file(source, keep_audio=True)
+    (tmp_path / "talk.lock").touch(exist_ok=True)
+    before = output_bytes(tmp_path)
+    calls_before = len(backend[1])
+    # Restore the real probe despite the fake-backend fixture.
+    monkeypatch.undo()
+    monkeypatch.setattr(pipeline, "require_apple_silicon", lambda: None)
+    monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
+    monkeypatch.setattr(pipeline, "disk_gate", lambda **kwargs: 10)
+    monkeypatch.setattr(pipeline, "extract_audio", lambda source, target: target.write_bytes(b"audio"))
+    def fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr="invalid audio")
+    monkeypatch.setattr(pipeline.subprocess, "run", fail)
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", backend[0])
+    with pytest.raises(TranscribeError, match="duration"):
+        pipeline.transcribe_file(source, force=prior)
+    assert len(backend[1]) == calls_before
+    assert output_bytes(tmp_path) == before
