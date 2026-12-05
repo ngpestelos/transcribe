@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 20261205
+
 ### Fixed
 
 - Reject generated timestamps beyond normalized audio duration plus a documented 100 ms allowance before publishing outputs or completion (#16).
@@ -64,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-file invocation: `transcribe a.mp4 b.mp4`.
 - Install via `uv tool install` / editable install; console script entry point `transcribe`.
 
-[Unreleased]: https://github.com/ngpestelos/transcribe/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/ngpestelos/transcribe/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.5
 [0.1.4]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.4
 [0.1.3]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.3
 [0.1.2]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.2
