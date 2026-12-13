@@ -56,12 +56,15 @@ transcribe part1.mp4 part2.mp4 -o ./out
 Generated JSON segments and SRT, VTT, and TSV endpoints are checked against
 `ffprobe`'s duration of the normalized audio sent to Whisper before outputs are
 published. A fixed 100 ms allowance permits small codec/timestamp rounding
-differences; it is not a guarantee for every codec. Larger overruns or an unknown
-nonpositive/nonfinite audio duration fail the attempt. The diagnostic names the
-segment (JSON uses zero-based indices), cue, or row, its endpoint, the audio
-duration, and the allowance. No words or timestamps are clamped. Source media and
-previously completed outputs survive failure, including a failed `--force` run.
-Existing verified completion records still skip without revalidation.
+differences; it is not a guarantee for every codec. Trailing 30 s Whisper window
+overshoots where `start <= duration` and `end <= duration + 30 s` are clamped to
+the normalized audio duration across JSON, SRT, VTT, and TSV. Larger overruns,
+segments starting past the audio duration, or an unknown nonpositive/nonfinite
+audio duration fail the attempt. The diagnostic names the segment (JSON uses
+zero-based indices), cue, or row, its endpoint, the audio duration, and the
+allowance. Source media and previously completed outputs survive failure,
+including a failed `--force` run. Existing verified completion records still skip
+without revalidation.
 
 ### Flags
 

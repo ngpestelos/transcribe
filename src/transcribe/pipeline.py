@@ -27,6 +27,7 @@ DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "en"
 MIN_FREE_GB = 5.0
 TIMESTAMP_TOLERANCE_SECONDS = 0.100
+TRAILING_WINDOW_SECONDS = 30.0
 OUTPUT_SUFFIXES = ("md", "srt", "vtt", "txt", "tsv", "json")
 
 
@@ -170,6 +171,104 @@ def probe_audio_duration(audio: Path) -> float:
     return duration
 
 
+def _caption_time_ms(value: str) -> int:
+    match = re.fullmatch(r"(?:(\d+):)?([0-5]\d):([0-5]\d)[.,](\d{3})", value)
+    if not match:
+        raise TranscribeError("Invalid caption timestamp from mlx_whisper")
+    try:
+        hours, minutes, seconds, milliseconds = (int(part or 0) for part in match.groups())
+    except ValueError as exc:
+        raise TranscribeError("Invalid caption timestamp from mlx_whisper") from exc
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + milliseconds
+
+
+def _format_caption_time(milliseconds: int, *, sep: str, include_hours: bool) -> str:
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, millis = divmod(remainder, 1000)
+    if include_hours or hours:
+        return f"{hours:02}:{minutes:02}:{seconds:02}{sep}{millis:03}"
+    return f"{minutes:02}:{seconds:02}{sep}{millis:03}"
+
+
+def _should_clamp_trailing(start_s: float, end_s: float, duration: float) -> bool:
+    return (
+        start_s <= duration
+        and duration + TIMESTAMP_TOLERANCE_SECONDS < end_s <= duration + TRAILING_WINDOW_SECONDS
+    )
+
+
+def clamp_trailing_endpoints(stage: Path, duration: float) -> None:
+    """Clamp Whisper's 30s-window EOF endpoint overshoot to the normalized audio duration."""
+    clamped_s = round(duration, 3)
+    clamped_ms = round(duration * 1000)
+
+    json_path = stage / "result.json"
+    if json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("segments"), list):
+            changed = False
+            for segment in data["segments"]:
+                if not isinstance(segment, dict):
+                    continue
+                start, end = segment.get("start"), segment.get("end")
+                if (
+                    isinstance(start, (int, float)) and not isinstance(start, bool)
+                    and isinstance(end, (int, float)) and not isinstance(end, bool)
+                    and _should_clamp_trailing(float(start), float(end), duration)
+                ):
+                    segment["end"] = clamped_s
+                    changed = True
+            if changed:
+                json_path.write_text(json.dumps(data), encoding="utf-8")
+
+    timing_re = re.compile(
+        r"^((?:\d+:)?[0-5]\d:[0-5]\d[.,]\d{3}) --> ((?:\d+:)?[0-5]\d:[0-5]\d[.,]\d{3})(.*)$"
+    )
+    for suffix, sep in (("srt", ","), ("vtt", ".")):
+        path = stage / f"result.{suffix}"
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        changed = False
+        for idx, line in enumerate(lines):
+            newline = "\n" if line.endswith("\n") else ""
+            raw = line[:-1] if newline else line
+            match = timing_re.match(raw)
+            if not match:
+                continue
+            start_str, end_str, rest = match.groups()
+            start_ms = _caption_time_ms(start_str)
+            end_ms = _caption_time_ms(end_str)
+            if _should_clamp_trailing(start_ms / 1000, end_ms / 1000, duration):
+                new_end = _format_caption_time(
+                    clamped_ms, sep=sep, include_hours=(end_str.count(":") == 2)
+                )
+                lines[idx] = f"{start_str} --> {new_end}{rest}{newline}"
+                changed = True
+        if changed:
+            path.write_text("".join(lines), encoding="utf-8")
+
+    tsv_path = stage / "result.tsv"
+    if tsv_path.is_file():
+        lines = tsv_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        changed = False
+        for idx, line in enumerate(lines[1:], start=1):
+            newline = "\n" if line.endswith("\n") else ""
+            raw = line[:-1] if newline else line
+            parts = raw.split("\t", 2)
+            if len(parts) == 3 and parts[0].isascii() and parts[1].isascii() and parts[0].isdigit() and parts[1].isdigit():
+                start_ms, end_ms = int(parts[0]), int(parts[1])
+                if _should_clamp_trailing(start_ms / 1000, end_ms / 1000, duration):
+                    lines[idx] = f"{parts[0]}\t{clamped_ms}\t{parts[2]}{newline}"
+                    changed = True
+        if changed:
+            tsv_path.write_text("".join(lines), encoding="utf-8")
+
+
 def validate_backend_outputs(stage: Path, duration: float) -> None:
     """Check promised UTF-8 formats before any final output is replaced."""
     contents = {}
@@ -197,16 +296,6 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
     if has_speech and (not contents["srt"].strip() or not contents["txt"].strip()):
         raise TranscribeError("Incomplete caption or text output from mlx_whisper")
 
-    def caption_time(value: str) -> int:
-        match = re.fullmatch(r"(?:(\d+):)?([0-5]\d):([0-5]\d)[.,](\d{3})", value)
-        if not match:
-            raise TranscribeError("Invalid caption timestamp from mlx_whisper")
-        try:
-            hours, minutes, seconds, milliseconds = (int(part or 0) for part in match.groups())
-        except ValueError as exc:
-            raise TranscribeError("Invalid caption timestamp from mlx_whisper") from exc
-        return ((hours * 60 + minutes) * 60 + seconds) * 1000 + milliseconds
-
     def captions(content: str, indexed: bool, label: str) -> None:
         cue_index = 0
         seen_cue = False
@@ -223,10 +312,10 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
                 if len(lines) <= offset or (indexed and not lines[0].isdigit()):
                     raise TranscribeError("Invalid caption cue from mlx_whisper")
                 times = lines[offset].split(" --> ")
-                if len(times) != 2 or caption_time(times[1]) < caption_time(times[0]):
+                if len(times) != 2 or _caption_time_ms(times[1]) < _caption_time_ms(times[0]):
                     raise TranscribeError("Invalid caption timing from mlx_whisper")
                 cue_index += 1
-                check_endpoint(caption_time(times[1]) / 1000, f"{label} cue {cue_index}")
+                check_endpoint(_caption_time_ms(times[1]) / 1000, f"{label} cue {cue_index}")
                 seen_cue = True
                 lines = lines[offset + 1:]
             # Paragraphs inside multiline speech continue the preceding cue.
@@ -521,6 +610,7 @@ def transcribe_file(
                     audio, out_dir=stage, base="result", model=model,
                     language=language, initial_prompt=initial_prompt,
                 )
+                clamp_trailing_endpoints(stage, duration)
                 validate_backend_outputs(stage, duration)
                 write_markdown_from_json(
                     stage / "result.json", stage / "result.md",

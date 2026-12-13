@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Clamp trailing 30 s Whisper window endpoint overshoots (`start <= duration` and `end <= duration + 30 s`) to the normalized audio duration across JSON, SRT, VTT, and TSV outputs before validation.
+
 ## [0.1.5] - 20261205
 
 ### Fixed

@@ -450,10 +450,10 @@ def test_null_duration_uses_segment_fallback_in_pipeline(tmp_path, backend, monk
 
 @pytest.mark.parametrize("prior", [False, True])
 @pytest.mark.parametrize("suffix,content,label", [
-    ("json", json.dumps({"segments": [{"start": 611.740, "end": 641.720, "text": "Thank you."}]}), "JSON segment 0"),
-    ("srt", "1\n00:10:11,740 --> 00:10:41,720\nThank you.\n\n", "SRT cue 1"),
-    ("vtt", "WEBVTT\n\n10:11.740 --> 10:41.720\nThank you.\n\n", "VTT cue 1"),
-    ("tsv", "start\tend\ttext\n611740\t641720\tThank you.\n", "TSV row 2"),
+    ("json", json.dumps({"segments": [{"start": 611.740, "end": 643.000, "text": "Thank you."}]}), "JSON segment 0"),
+    ("srt", "1\n00:10:11,740 --> 00:10:43,000\nThank you.\n\n", "SRT cue 1"),
+    ("vtt", "WEBVTT\n\n10:11.740 --> 10:43.000\nThank you.\n\n", "VTT cue 1"),
+    ("tsv", "start\tend\ttext\n611740\t643000\tThank you.\n", "TSV row 2"),
 ])
 def test_overrun_never_publishes(tmp_path, backend, monkeypatch, capsys, prior, suffix, content, label):
     from transcribe import cli
@@ -471,14 +471,21 @@ def test_overrun_never_publishes(tmp_path, backend, monkeypatch, capsys, prior, 
     assert cli.main([str(source), *(["--force"] if prior else [])]) == 1
     captured = capsys.readouterr()
     assert "done:" not in captured.out
-    for expected in (label, "641.720s", "612.661s", "0.100s"):
+    for expected in (label, "643.000s", "612.661s", "0.100s"):
         assert expected in captured.err
     assert source.read_bytes() == b"original recording"
     assert output_bytes(tmp_path) == before
 
 
-@pytest.mark.parametrize("endpoint,passes", [(611.040, True), (612.661, True), (612.761, True), (612.762, False)])
-def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint, passes):
+@pytest.mark.parametrize("endpoint,expected_end,passes", [
+    (611.040, 611.040, True),
+    (612.661, 612.661, True),
+    (612.761, 612.761, True),
+    (612.762, 612.661, True),
+    (641.720, 612.661, True),
+    (642.662, None, False),
+])
+def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint, expected_end, passes):
     source = source_file(tmp_path)
     milliseconds = round(endpoint * 1000)
     minutes, remainder = divmod(milliseconds, 60000)
@@ -498,11 +505,34 @@ def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint,
     if passes:
         pipeline.transcribe_file(source)
         assert outputs_exist(tmp_path, "talk")
-        assert json.loads((tmp_path / "talk.json").read_text())["segments"][0]["end"] == endpoint
+        assert json.loads((tmp_path / "talk.json").read_text())["segments"][0]["end"] == expected_end
+        if expected_end != endpoint:
+            assert "00:10:12,661" in (tmp_path / "talk.srt").read_text()
+            assert "00:10:12.661" in (tmp_path / "talk.vtt").read_text()
+            assert "\t612661\t" in (tmp_path / "talk.tsv").read_text()
     else:
         with pytest.raises(TranscribeError, match="endpoint"):
             pipeline.transcribe_file(source)
         assert not (tmp_path / "talk.complete.json").exists()
+
+
+def test_overrun_past_duration_start_still_rejected(tmp_path, backend, monkeypatch):
+    source = source_file(tmp_path)
+
+    def run(audio, *, out_dir, base, **kwargs):
+        for suffix, content in {
+            "json": json.dumps({"segments": [{"start": 613.0, "end": 620.0, "text": "Hallucination."}]}),
+            "srt": "1\n00:10:13,000 --> 00:10:20,000\nHallucination.\n\n",
+            "vtt": "WEBVTT\n\n00:10:13.000 --> 00:10:20.000\nHallucination.\n\n",
+            "txt": "Hallucination.\n",
+            "tsv": "start\tend\ttext\n613000\t620000\tHallucination.\n",
+        }.items():
+            (out_dir / f"{base}.{suffix}").write_text(content)
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
+    with pytest.raises(TranscribeError, match="endpoint"):
+        pipeline.transcribe_file(source)
+    assert not (tmp_path / "talk.complete.json").exists()
 
 
 @pytest.mark.parametrize("output", ["", "N/A", "nan", "inf", "0", "-1", "612.661\n"])
