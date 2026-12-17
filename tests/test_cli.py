@@ -41,6 +41,34 @@ def test_batch_continues_after_expected_failure(tmp_path, monkeypatch, capsys, f
     assert (tmp_path / "second.md").is_file()
 
 
+def test_shared_lock_cannot_alias_a_batch_input(tmp_path, monkeypatch, capsys):
+    recording = tmp_path / "talk.complete.mp4"
+    lock = tmp_path / "talk.lock"
+    recording.touch()
+    lock.write_bytes(b"original")
+
+    def run(source, **kwargs):
+        assert source == lock.resolve()
+        raise pipeline.TranscribeError("not audio")
+
+    monkeypatch.setattr(cli, "transcribe_file", run)
+    assert cli.main([str(recording), str(lock), "--force"]) == 1
+    assert "aliases the source" in capsys.readouterr().err
+    assert lock.read_bytes() == b"original"
+
+
+def test_batch_does_not_swallow_programming_errors(tmp_path, monkeypatch):
+    source = tmp_path / "talk.mp4"
+    source.touch()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("backend bug")
+
+    monkeypatch.setattr(cli, "transcribe_file", broken)
+    with pytest.raises(RuntimeError, match="backend bug"):
+        cli.main([str(source)])
+
+
 def test_cli_and_build_version_agree(capsys):
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     if "version" in project["project"]:

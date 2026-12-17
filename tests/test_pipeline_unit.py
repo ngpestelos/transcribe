@@ -160,6 +160,89 @@ def test_case_insensitive_source_alias_rejected(tmp_path, backend):
     assert source.read_bytes() == b"original recording"
 
 
+@pytest.mark.parametrize("suffix", ["srt", "vtt", "txt", "tsv", "json"])
+def test_truncated_output_never_replaces_or_skips(tmp_path, backend, monkeypatch, suffix):
+    source = source_file(tmp_path)
+    segments = [{"start": i, "end": i + 1, "text": word} for i, word in enumerate(("one", "two"))]
+    full = {
+        "srt": "1\n00:00:00,000 --> 00:00:01,000\none\n\n2\n00:00:01,000 --> 00:00:02,000\ntwo\n\n",
+        "vtt": "WEBVTT\n\n00:00.000 --> 00:01.000\none\n\n00:01.000 --> 00:02.000\ntwo\n\n",
+        "txt": "one\ntwo\n",
+        "tsv": "start\tend\ttext\n0\t1000\tone\n1000\t2000\ttwo\n",
+        "json": json.dumps({"segments": segments}),
+    }
+
+    def run(audio, *, out_dir, base, **kwargs):
+        for ext, text in full.items():
+            (out_dir / f"{base}.{ext}").write_text(text)
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
+    pipeline.transcribe_file(source)
+    before = output_bytes(tmp_path)
+    if suffix == "json":
+        full[suffix] = json.dumps({"segments": segments[:1]})
+    else:
+        full[suffix] = full[suffix].split("one\n")[0] + "one\n"
+    with pytest.raises(TranscribeError, match="Incomplete"):
+        pipeline.transcribe_file(source, force=True)
+    assert output_bytes(tmp_path) == before
+
+    # Older versions could record matching hashes for an incomplete set.
+    partial = tmp_path / f"talk.{suffix}"
+    partial.write_text(full[suffix])
+    marker = tmp_path / "talk.complete.json"
+    record = json.loads(marker.read_text())
+    record["artifacts"][suffix] = pipeline.file_digest(partial)
+    marker.write_text(json.dumps(record))
+    before = output_bytes(tmp_path)
+    with pytest.raises(TranscribeError, match="--force"):
+        pipeline.transcribe_file(source)
+    assert output_bytes(tmp_path) == before
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_completion_cannot_replace_another_transcript(tmp_path, backend, reverse):
+    sources = [source_file(tmp_path, name) for name in ("talk.mp4", "talk.complete.mp4")]
+    first, second = reversed(sources) if reverse else sources
+    pipeline.transcribe_file(first)
+    assert pipeline.transcribe_file(first, force=True).base == first.stem
+    before = output_bytes(tmp_path)
+    with pytest.raises(TranscribeError, match="collision"):
+        pipeline.transcribe_file(second, force=True)
+    assert output_bytes(tmp_path) == before
+    assert pipeline.transcribe_file(first).skipped
+
+
+@pytest.mark.parametrize("suffix", ["srt", "vtt", "tsv"])
+def test_partial_cue_text_fails_even_when_count_matches(tmp_path, backend, monkeypatch, suffix):
+    source = source_file(tmp_path)
+
+    def run(audio, *, out_dir, base, **kwargs):
+        backend[0](audio, out_dir=out_dir, base=base, **kwargs)
+        path = out_dir / f"{base}.{suffix}"
+        path.write_text(path.read_text().replace("hello", "hell"))
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
+    with pytest.raises(TranscribeError, match="Incomplete"):
+        pipeline.transcribe_file(source)
+    assert not (tmp_path / "talk.complete.json").exists()
+
+
+@pytest.mark.parametrize("bad_output", [False, True])
+def test_symlink_loop_does_not_abort_batch(tmp_path, backend, capsys, bad_output):
+    from transcribe import cli
+
+    bad = source_file(tmp_path, "loop.mp4") if bad_output else tmp_path / "loop.mp4"
+    loop = tmp_path / "loop.md" if bad_output else bad
+    loop.symlink_to(loop)
+    good = source_file(tmp_path)
+    assert cli.main([str(bad), str(good)]) == 1
+    captured = capsys.readouterr()
+    assert "loop.mp4" in captured.err and "Traceback" not in captured.err
+    assert "done: talk.mp4" in captured.out
+    assert outputs_exist(tmp_path, "talk")
+
+
 def test_failed_forced_rerun_preserves_completed_outputs(tmp_path, backend, monkeypatch):
     source = source_file(tmp_path)
     dest = tmp_path / "out"
@@ -345,8 +428,10 @@ def test_empty_text_segments_remain_valid_silence(tmp_path, backend, monkeypatch
     assert not pipeline.transcribe_file(source).skipped
 
 
-def test_same_stem_writers_serialize_and_skip(tmp_path, backend, monkeypatch):
+@pytest.mark.parametrize("collision", [False, True])
+def test_overlapping_writers_serialize(tmp_path, backend, monkeypatch, collision):
     source = source_file(tmp_path)
+    other = source_file(tmp_path, "talk.complete.mp4") if collision else source
     started, release = threading.Event(), threading.Event()
     results, errors = [], []
     def run(*args, **kwargs):
@@ -354,12 +439,13 @@ def test_same_stem_writers_serialize_and_skip(tmp_path, backend, monkeypatch):
         assert release.wait(5)
         backend[0](*args, **kwargs)
     monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
-    def transcribe():
+    def transcribe(recording):
         try:
-            results.append(pipeline.transcribe_file(source))
+            results.append(pipeline.transcribe_file(recording))
         except BaseException as exc:
             errors.append(exc)
-    first, second = threading.Thread(target=transcribe), threading.Thread(target=transcribe)
+    first = threading.Thread(target=transcribe, args=(source,))
+    second = threading.Thread(target=transcribe, args=(other,))
     first.start()
     try:
         assert started.wait(5)
@@ -370,9 +456,14 @@ def test_same_stem_writers_serialize_and_skip(tmp_path, backend, monkeypatch):
         if second.ident is not None:
             second.join(5)
     assert not first.is_alive() and not second.is_alive()
-    assert not errors
     assert len(backend[1]) == 1
-    assert sorted(result.skipped for result in results) == [False, True]
+    if collision:
+        assert len(errors) == 1 and isinstance(errors[0], TranscribeError)
+        assert "collision" in str(errors[0])
+        assert outputs_exist(tmp_path, "talk")
+    else:
+        assert not errors
+        assert sorted(result.skipped for result in results) == [False, True]
 
 
 @pytest.mark.parametrize("prior", [False, True])

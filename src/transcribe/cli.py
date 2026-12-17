@@ -14,8 +14,10 @@ from transcribe.pipeline import (
     TranscribeError,
     artifact_paths,
     check_environment,
+    lock_path,
     reject_source_aliases,
     resolve_base,
+    resolve_path,
     transcribe_file,
 )
 
@@ -109,18 +111,25 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--name requires a single source file")
 
         exit_code = 0
+        sources = []
         for source in args.sources:
             try:
-                resolved_source = source.expanduser().resolve()
-                base = resolve_base(resolved_source, args.name)
-                dest = (args.out or resolved_source.parent).expanduser().resolve()
+                sources.append(resolve_path(source.expanduser()))
+            except OSError as exc:
+                print(f"error: {source}: {exc}", file=sys.stderr)
+                exit_code = 1
+
+        for source in sources:
+            try:
+                base = resolve_base(source, args.name)
+                dest = resolve_path((args.out or source.parent).expanduser())
                 prospective = [
                     *artifact_paths(dest, base).values(),
                     dest / f"{base}.complete.json",
-                    dest / f"{base}.lock",
+                    lock_path(dest, base),
                 ]
-                for named_source in args.sources:
-                    reject_source_aliases(named_source.expanduser().resolve(), prospective)
+                for named_source in sources:
+                    reject_source_aliases(named_source, prospective)
                 result = transcribe_file(
                     source,
                     out_dir=args.out,
