@@ -27,6 +27,7 @@ DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "en"
 MIN_FREE_GB = 5.0
 TIMESTAMP_TOLERANCE_SECONDS = 0.100
+WHISPER_TAIL_WINDOW_SECONDS = 30.0
 OUTPUT_SUFFIXES = ("md", "srt", "vtt", "txt", "tsv", "json")
 
 
@@ -184,16 +185,33 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
     except ValueError as exc:
         raise TranscriptValidationError(f"Invalid JSON from mlx_whisper: {exc}") from exc
     validate_transcript(data)
-    def check_endpoint(endpoint: float, label: str) -> None:
-        if endpoint > duration + TIMESTAMP_TOLERANCE_SECONDS:
-            raise TranscribeError(
-                f"{label} endpoint {endpoint:.3f}s exceeds normalized audio duration "
-                f"{duration:.3f}s (tolerance {TIMESTAMP_TOLERANCE_SECONDS:.3f}s)"
-            )
+    def check_endpoint(start: float, endpoint: float, label: str, *, is_last: bool) -> float | None:
+        if endpoint <= duration + TIMESTAMP_TOLERANCE_SECONDS:
+            return None
+        if (
+            is_last
+            and start <= duration + TIMESTAMP_TOLERANCE_SECONDS
+            and endpoint <= duration + WHISPER_TAIL_WINDOW_SECONDS + TIMESTAMP_TOLERANCE_SECONDS
+        ):
+            return max(start, round(duration, 3))
+        raise TranscribeError(
+            f"{label} endpoint {endpoint:.3f}s exceeds normalized audio duration "
+            f"{duration:.3f}s (tolerance {TIMESTAMP_TOLERANCE_SECONDS:.3f}s)"
+        )
 
-    for index, segment in enumerate(data["segments"]):
-        check_endpoint(segment["end"], f"JSON segment {index}")
-    has_speech = any(segment["text"].strip() for segment in data["segments"])
+    segments = data["segments"]
+    json_clamped = False
+    for index, segment in enumerate(segments):
+        clamped = check_endpoint(
+            segment["start"], segment["end"], f"JSON segment {index}",
+            is_last=(index == len(segments) - 1),
+        )
+        if clamped is not None:
+            segment["end"] = clamped
+            json_clamped = True
+    if json_clamped:
+        (stage / "result.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    has_speech = any(segment["text"].strip() for segment in segments)
     if has_speech and (not contents["srt"].strip() or not contents["txt"].strip()):
         raise TranscribeError("Incomplete caption or text output from mlx_whisper")
 
@@ -207,11 +225,21 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
             raise TranscribeError("Invalid caption timestamp from mlx_whisper") from exc
         return ((hours * 60 + minutes) * 60 + seconds) * 1000 + milliseconds
 
-    def captions(content: str, indexed: bool, label: str) -> None:
-        cue_index = 0
+    def format_caption_time(seconds: float, original: str, sep: str) -> str:
+        total_ms = round(seconds * 1000)
+        hours, rem = divmod(total_ms, 3_600_000)
+        minutes, rem = divmod(rem, 60_000)
+        secs, millis = divmod(rem, 1000)
+        if original.count(":") == 2 or hours > 0:
+            return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
+        return f"{minutes:02d}:{secs:02d}{sep}{millis:03d}"
+
+    def captions(content: str, indexed: bool, label: str) -> str | None:
+        blocks = re.split(r"\n\s*\n", content.strip())
+        cues: list[tuple[int, int, str, str, int, int]] = []
         seen_cue = False
         has_payload = False
-        for block in re.split(r"\n\s*\n", content.strip()):
+        for block_idx, block in enumerate(blocks):
             if not block:
                 continue
             lines = block.splitlines()
@@ -223,28 +251,51 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
                 if len(lines) <= offset or (indexed and not lines[0].isdigit()):
                     raise TranscribeError("Invalid caption cue from mlx_whisper")
                 times = lines[offset].split(" --> ")
-                if len(times) != 2 or caption_time(times[1]) < caption_time(times[0]):
+                if len(times) != 2:
                     raise TranscribeError("Invalid caption timing from mlx_whisper")
-                cue_index += 1
-                check_endpoint(caption_time(times[1]) / 1000, f"{label} cue {cue_index}")
+                start_ms, end_ms = caption_time(times[0]), caption_time(times[1])
+                if end_ms < start_ms:
+                    raise TranscribeError("Invalid caption timing from mlx_whisper")
+                cues.append((block_idx, offset, times[0], times[1], start_ms, end_ms))
                 seen_cue = True
                 lines = lines[offset + 1:]
             # Paragraphs inside multiline speech continue the preceding cue.
             has_payload |= any(line.strip() for line in lines)
         if has_speech and not has_payload:
             raise TranscribeError("Incomplete caption speech output from mlx_whisper")
+        sep = "," if indexed else "."
+        clamped_any = False
+        for cue_num, (block_idx, offset, start_str, end_str, start_ms, end_ms) in enumerate(cues, start=1):
+            clamped = check_endpoint(
+                start_ms / 1000, end_ms / 1000, f"{label} cue {cue_num}",
+                is_last=(cue_num == len(cues)),
+            )
+            if clamped is not None:
+                block_lines = blocks[block_idx].splitlines()
+                block_lines[offset] = f"{start_str} --> {format_caption_time(clamped, end_str, sep)}"
+                blocks[block_idx] = "\n".join(block_lines)
+                clamped_any = True
+        if not clamped_any:
+            return None
+        return "\n\n".join(blocks) + "\n"
 
-    captions(contents["srt"], indexed=True, label="SRT")
+    clamped_srt = captions(contents["srt"], indexed=True, label="SRT")
+    if clamped_srt is not None:
+        (stage / "result.srt").write_text(clamped_srt, encoding="utf-8")
     vtt = contents["vtt"].splitlines()
     if not vtt or vtt[0].strip() != "WEBVTT":
         raise TranscribeError("Invalid VTT output from mlx_whisper")
-    captions("\n".join(vtt[1:]), indexed=False, label="VTT")
+    clamped_vtt = captions("\n".join(vtt[1:]), indexed=False, label="VTT")
+    if clamped_vtt is not None:
+        (stage / "result.vtt").write_text(f"{vtt[0]}\n\n{clamped_vtt}", encoding="utf-8")
     # mlx-whisper prints literal text, rather than CSV-escaped fields.
-    rows = [line.split("\t", 2) for line in contents["tsv"].splitlines()]
+    raw_tsv_lines = contents["tsv"].splitlines()
+    rows = [line.split("\t", 2) for line in raw_tsv_lines]
     if not rows or rows[0] != ["start", "end", "text"]:
         raise TranscribeError("Invalid TSV header from mlx_whisper")
     seen_row = False
     has_tsv_payload = False
+    tsv_timed_rows: list[tuple[int, int, int, str]] = []
     for row_index, row in enumerate(rows[1:], start=2):
         if row == [""]:
             continue
@@ -260,11 +311,22 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
             valid = False
         if not valid:
             raise TranscribeError("Invalid TSV row from mlx_whisper")
-        check_endpoint(int(row[1]) / 1000, f"TSV row {row_index}")
+        tsv_timed_rows.append((row_index, int(row[0]), int(row[1]), row[2]))
         seen_row = True
         has_tsv_payload |= bool(row[2].strip())
     if has_speech and not has_tsv_payload:
         raise TranscribeError("Incomplete TSV speech output from mlx_whisper")
+    tsv_clamped = False
+    for idx, (row_index, start_ms, end_ms, text) in enumerate(tsv_timed_rows):
+        clamped = check_endpoint(
+            start_ms / 1000, end_ms / 1000, f"TSV row {row_index}",
+            is_last=(idx == len(tsv_timed_rows) - 1),
+        )
+        if clamped is not None:
+            raw_tsv_lines[row_index - 1] = f"{start_ms}\t{round(clamped * 1000)}\t{text}"
+            tsv_clamped = True
+    if tsv_clamped:
+        (stage / "result.tsv").write_text("\n".join(raw_tsv_lines) + "\n", encoding="utf-8")
 
 
 def publish_outputs(stage: Path, paths: dict[str, Path], completion: Path, keep_audio: bool) -> None:

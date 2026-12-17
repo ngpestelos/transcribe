@@ -450,10 +450,10 @@ def test_null_duration_uses_segment_fallback_in_pipeline(tmp_path, backend, monk
 
 @pytest.mark.parametrize("prior", [False, True])
 @pytest.mark.parametrize("suffix,content,label", [
-    ("json", json.dumps({"segments": [{"start": 611.740, "end": 641.720, "text": "Thank you."}]}), "JSON segment 0"),
-    ("srt", "1\n00:10:11,740 --> 00:10:41,720\nThank you.\n\n", "SRT cue 1"),
-    ("vtt", "WEBVTT\n\n10:11.740 --> 10:41.720\nThank you.\n\n", "VTT cue 1"),
-    ("tsv", "start\tend\ttext\n611740\t641720\tThank you.\n", "TSV row 2"),
+    ("json", json.dumps({"segments": [{"start": 611.740, "end": 643.000, "text": "Thank you."}]}), "JSON segment 0"),
+    ("srt", "1\n00:10:11,740 --> 00:10:43,000\nThank you.\n\n", "SRT cue 1"),
+    ("vtt", "WEBVTT\n\n10:11.740 --> 10:43.000\nThank you.\n\n", "VTT cue 1"),
+    ("tsv", "start\tend\ttext\n611740\t643000\tThank you.\n", "TSV row 2"),
 ])
 def test_overrun_never_publishes(tmp_path, backend, monkeypatch, capsys, prior, suffix, content, label):
     from transcribe import cli
@@ -471,14 +471,64 @@ def test_overrun_never_publishes(tmp_path, backend, monkeypatch, capsys, prior, 
     assert cli.main([str(source), *(["--force"] if prior else [])]) == 1
     captured = capsys.readouterr()
     assert "done:" not in captured.out
-    for expected in (label, "641.720s", "612.661s", "0.100s"):
+    for expected in (label, "643.000s", "612.661s", "0.100s"):
         assert expected in captured.err
     assert source.read_bytes() == b"original recording"
     assert output_bytes(tmp_path) == before
 
 
-@pytest.mark.parametrize("endpoint,passes", [(611.040, True), (612.661, True), (612.761, True), (612.762, False)])
-def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint, passes):
+def test_non_final_or_post_duration_start_never_clamps(tmp_path, backend, monkeypatch):
+    source = source_file(tmp_path)
+
+    def run_non_final(audio, *, out_dir, base, **kwargs):
+        backend[0](audio, out_dir=out_dir, base=base, **kwargs)
+        (out_dir / f"{base}.json").write_text(json.dumps({"segments": [
+            {"start": 610.0, "end": 620.0, "text": "First."},
+            {"start": 611.0, "end": 612.0, "text": "Second."},
+        ]}))
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run_non_final)
+    with pytest.raises(TranscribeError, match="JSON segment 0 endpoint 620.000s"):
+        pipeline.transcribe_file(source)
+
+    def run_late_start(audio, *, out_dir, base, **kwargs):
+        backend[0](audio, out_dir=out_dir, base=base, **kwargs)
+        (out_dir / f"{base}.json").write_text(json.dumps({"segments": [
+            {"start": 613.0, "end": 620.0, "text": "Late."},
+        ]}))
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run_late_start)
+    with pytest.raises(TranscribeError, match="JSON segment 0 endpoint 620.000s"):
+        pipeline.transcribe_file(source)
+
+
+def test_tail_window_overshoot_clamped_all_formats(tmp_path, backend, monkeypatch):
+    source = source_file(tmp_path)
+
+    def run(audio, *, out_dir, base, **kwargs):
+        for suffix, content in {
+            "json": json.dumps({"segments": [{"start": 611.740, "end": 641.720, "text": "Thank you."}]}),
+            "srt": "1\n00:10:11,740 --> 00:10:41,720\nThank you.\n\n",
+            "vtt": "WEBVTT\n\n10:11.740 --> 10:41.720\nThank you.\n\n",
+            "txt": "Thank you.\n",
+            "tsv": "start\tend\ttext\n611740\t641720\tThank you.\n",
+        }.items():
+            (out_dir / f"{base}.{suffix}").write_text(content)
+
+    monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
+    pipeline.transcribe_file(source)
+    assert outputs_exist(tmp_path, "talk")
+    assert json.loads((tmp_path / "talk.json").read_text())["segments"][0]["end"] == 612.661
+    assert "00:10:11,740 --> 00:10:12,661" in (tmp_path / "talk.srt").read_text()
+    assert "10:11.740 --> 10:12.661" in (tmp_path / "talk.vtt").read_text()
+    assert "611740\t612661\tThank you." in (tmp_path / "talk.tsv").read_text()
+
+
+@pytest.mark.parametrize(
+    "endpoint,expected_end",
+    [(611.040, 611.040), (612.661, 612.661), (612.761, 612.761), (612.762, 612.661), (642.761, 612.661), (642.762, None)],
+)
+def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint, expected_end):
     source = source_file(tmp_path)
     milliseconds = round(endpoint * 1000)
     minutes, remainder = divmod(milliseconds, 60000)
@@ -495,10 +545,10 @@ def test_duration_boundary_all_formats(tmp_path, backend, monkeypatch, endpoint,
             (out_dir / f"{base}.{suffix}").write_text(content)
 
     monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
-    if passes:
+    if expected_end is not None:
         pipeline.transcribe_file(source)
         assert outputs_exist(tmp_path, "talk")
-        assert json.loads((tmp_path / "talk.json").read_text())["segments"][0]["end"] == endpoint
+        assert json.loads((tmp_path / "talk.json").read_text())["segments"][0]["end"] == expected_end
     else:
         with pytest.raises(TranscribeError, match="endpoint"):
             pipeline.transcribe_file(source)
