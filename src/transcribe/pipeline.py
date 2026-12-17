@@ -95,6 +95,13 @@ def artifact_paths(out_dir: Path, base: str) -> dict[str, Path]:
     return paths
 
 
+def lock_path(out_dir: Path, base: str) -> Path:
+    # talk.complete.json is both talk's marker and talk.complete's transcript.
+    while base.casefold().endswith(".complete"):
+        base = base[:-len(".complete")]
+    return out_dir / f"{base}.lock"
+
+
 def file_digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -105,7 +112,7 @@ def read_completion(path: Path) -> dict | None:
         return None
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeError):
+    except (ValueError, RecursionError):
         return None
     return record if isinstance(record, dict) else None
 
@@ -121,17 +128,33 @@ def outputs_exist(out_dir: Path, base: str) -> bool:
     paths = artifact_paths(out_dir, base)
     if not artifacts.keys() <= paths.keys():
         return False
-    return all(
+    if not all(
         isinstance(digest, str) and paths[suffix].is_file()
         and file_digest(paths[suffix]) == digest
         for suffix, digest in artifacts.items()
-    )
+    ):
+        return False
+    # A matching digest can also describe a truncated file from an older run.
+    try:
+        validate_backend_outputs(out_dir, duration=None, base=base)
+    except (TranscribeError, TranscriptValidationError, UnicodeError):
+        return False
+    return True
+
+
+def resolve_path(path: Path) -> Path:
+    # Path.resolve raises RuntimeError for symlink loops on Python 3.11/3.12.
+    # Keep filesystem failures as OSError and allow not-yet-created outputs.
+    try:
+        return Path(os.path.realpath(path, strict=True))
+    except FileNotFoundError:
+        return Path(os.path.realpath(path))
 
 
 def reject_source_aliases(source: Path, paths: list[Path]) -> None:
     for path in paths:
         if (
-            str(path.resolve()).casefold() == str(source).casefold()
+            str(resolve_path(path)).casefold() == str(source).casefold()
             or (source.exists() and path.exists() and path.samefile(source))
         ):
             raise TranscribeError(f"Output path aliases the source recording: {path}")
@@ -171,22 +194,23 @@ def probe_audio_duration(audio: Path) -> float:
     return duration
 
 
-def validate_backend_outputs(stage: Path, duration: float) -> None:
-    """Check promised UTF-8 formats before any final output is replaced."""
+def validate_backend_outputs(stage: Path, duration: float | None, *, base: str = "result") -> None:
+    """Check segment coverage. Only fresh, staged files get timing corrections."""
+    paths = artifact_paths(stage, base)
     contents = {}
     for suffix in ("json", "srt", "vtt", "txt", "tsv"):
-        path = stage / f"result.{suffix}"
+        path = paths[suffix]
         if not path.is_file():
             raise TranscribeError(f"Expected {suffix.upper()} output missing: {path}")
         contents[suffix] = path.read_text(encoding="utf-8")
 
     try:
         data = json.loads(contents["json"])
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise TranscriptValidationError(f"Invalid JSON from mlx_whisper: {exc}") from exc
     validate_transcript(data)
     def check_endpoint(start: float, endpoint: float, label: str, *, is_last: bool) -> float | None:
-        if endpoint <= duration + TIMESTAMP_TOLERANCE_SECONDS:
+        if duration is None or endpoint <= duration + TIMESTAMP_TOLERANCE_SECONDS:
             return None
         if (
             is_last
@@ -210,10 +234,21 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
             segment["end"] = clamped
             json_clamped = True
     if json_clamped:
-        (stage / "result.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    has_speech = any(segment["text"].strip() for segment in segments)
-    if has_speech and (not contents["srt"].strip() or not contents["txt"].strip()):
-        raise TranscribeError("Incomplete caption or text output from mlx_whisper")
+        paths["json"].write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    texts = [segment["text"].strip() for segment in segments]
+    expected_txt = "\n".join(texts).replace("\r\n", "\n").replace("\r", "\n")
+    if contents["txt"].strip() != expected_txt.strip():
+        raise TranscribeError("Incomplete TXT output from mlx_whisper")
+
+    def check_text(label: str, payloads: list[list[str]]) -> None:
+        # The subtitle writer escapes arrows. Tabs in TSV become spaces.
+        if len(payloads) != len(texts):
+            raise TranscribeError(f"Incomplete {label} output from mlx_whisper")
+        for index, (lines, text) in enumerate(zip(payloads, texts), 1):
+            expected = text if label == "TSV" else text.replace("-->", "->")
+            if " ".join(lines).split() != expected.split():
+                raise TranscribeError(f"Incomplete {label} text at segment {index} from mlx_whisper")
 
     def caption_time(value: str) -> int:
         match = re.fullmatch(r"(?:(\d+):)?([0-5]\d):([0-5]\d)[.,](\d{3})", value)
@@ -237,14 +272,13 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
     def captions(content: str, indexed: bool, label: str) -> str | None:
         blocks = re.split(r"\n\s*\n", content.strip())
         cues: list[tuple[int, int, str, str, int, int]] = []
-        seen_cue = False
-        has_payload = False
+        payloads: list[list[str]] = []
         for block_idx, block in enumerate(blocks):
             if not block:
                 continue
             lines = block.splitlines()
             offset = 1 if indexed else 0
-            new_cue = not seen_cue or "-->" in lines[0] or (
+            new_cue = not cues or "-->" in lines[0] or (
                 indexed and len(lines) > 1 and "-->" in lines[1]
             )
             if new_cue:
@@ -257,12 +291,10 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
                 if end_ms < start_ms:
                     raise TranscribeError("Invalid caption timing from mlx_whisper")
                 cues.append((block_idx, offset, times[0], times[1], start_ms, end_ms))
-                seen_cue = True
+                payloads.append([])
                 lines = lines[offset + 1:]
             # Paragraphs inside multiline speech continue the preceding cue.
-            has_payload |= any(line.strip() for line in lines)
-        if has_speech and not has_payload:
-            raise TranscribeError("Incomplete caption speech output from mlx_whisper")
+            payloads[-1].extend(lines)
         sep = "," if indexed else "."
         clamped_any = False
         for cue_num, (block_idx, offset, start_str, end_str, start_ms, end_ms) in enumerate(cues, start=1):
@@ -275,33 +307,33 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
                 block_lines[offset] = f"{start_str} --> {format_caption_time(clamped, end_str, sep)}"
                 blocks[block_idx] = "\n".join(block_lines)
                 clamped_any = True
+        check_text(label, payloads)
         if not clamped_any:
             return None
         return "\n\n".join(blocks) + "\n"
 
     clamped_srt = captions(contents["srt"], indexed=True, label="SRT")
     if clamped_srt is not None:
-        (stage / "result.srt").write_text(clamped_srt, encoding="utf-8")
+        paths["srt"].write_text(clamped_srt, encoding="utf-8")
     vtt = contents["vtt"].splitlines()
     if not vtt or vtt[0].strip() != "WEBVTT":
         raise TranscribeError("Invalid VTT output from mlx_whisper")
     clamped_vtt = captions("\n".join(vtt[1:]), indexed=False, label="VTT")
     if clamped_vtt is not None:
-        (stage / "result.vtt").write_text(f"{vtt[0]}\n\n{clamped_vtt}", encoding="utf-8")
+        paths["vtt"].write_text(f"{vtt[0]}\n\n{clamped_vtt}", encoding="utf-8")
     # mlx-whisper prints literal text, rather than CSV-escaped fields.
     raw_tsv_lines = contents["tsv"].splitlines()
     rows = [line.split("\t", 2) for line in raw_tsv_lines]
     if not rows or rows[0] != ["start", "end", "text"]:
         raise TranscribeError("Invalid TSV header from mlx_whisper")
-    seen_row = False
-    has_tsv_payload = False
+    tsv_payloads: list[list[str]] = []
     tsv_timed_rows: list[tuple[int, int, int, str]] = []
     for row_index, row in enumerate(rows[1:], start=2):
         if row == [""]:
             continue
-        if len(row) == 1 and seen_row:
+        if len(row) == 1 and tsv_payloads:
             # The backend writes embedded newlines in segment text literally.
-            has_tsv_payload |= bool(row[0].strip())
+            tsv_payloads[-1].append(row[0])
             continue
         if len(row) != 3 or not row[0].isascii() or not row[1].isascii():
             raise TranscribeError("Invalid TSV row from mlx_whisper")
@@ -312,10 +344,7 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
         if not valid:
             raise TranscribeError("Invalid TSV row from mlx_whisper")
         tsv_timed_rows.append((row_index, int(row[0]), int(row[1]), row[2]))
-        seen_row = True
-        has_tsv_payload |= bool(row[2].strip())
-    if has_speech and not has_tsv_payload:
-        raise TranscribeError("Incomplete TSV speech output from mlx_whisper")
+        tsv_payloads.append([row[2]])
     tsv_clamped = False
     for idx, (row_index, start_ms, end_ms, text) in enumerate(tsv_timed_rows):
         clamped = check_endpoint(
@@ -325,8 +354,9 @@ def validate_backend_outputs(stage: Path, duration: float) -> None:
         if clamped is not None:
             raw_tsv_lines[row_index - 1] = f"{start_ms}\t{round(clamped * 1000)}\t{text}"
             tsv_clamped = True
+    check_text("TSV", tsv_payloads)
     if tsv_clamped:
-        (stage / "result.tsv").write_text("\n".join(raw_tsv_lines) + "\n", encoding="utf-8")
+        paths["tsv"].write_text("\n".join(raw_tsv_lines) + "\n", encoding="utf-8")
 
 
 def publish_outputs(stage: Path, paths: dict[str, Path], completion: Path, keep_audio: bool) -> None:
@@ -534,14 +564,14 @@ def transcribe_file(
         require_apple_silicon()
         require_bin("ffmpeg")
         require_bin("ffprobe")
-        source = source.expanduser().resolve()
+        source = resolve_path(source.expanduser())
         if not source.is_file():
             raise TranscribeError(f"Source not found: {source}")
         base = resolve_base(source, name)
-        dest = (out_dir or source.parent).expanduser().resolve()
+        dest = resolve_path((out_dir or source.parent).expanduser())
         paths = artifact_paths(dest, base)
         completion = dest / f"{base}.complete.json"
-        lock = dest / f"{base}.lock"
+        lock = lock_path(dest, base)
         protected = [*paths.values(), completion, lock]
         reject_source_aliases(source, protected)
         dest.mkdir(parents=True, exist_ok=True)
@@ -550,6 +580,14 @@ def transcribe_file(
             reject_source_aliases(source, protected)
             source_identity = {"path": str(source), "sha256": file_digest(source)}
             record = read_completion(completion)
+            if record and "segments" in record:
+                raise TranscribeError(f"Output collision: {completion} is a transcript. Use --name or --out.")
+            if base.casefold().endswith(".complete"):
+                existing = read_completion(paths["json"])
+                if existing and "artifacts" in existing:
+                    raise TranscribeError(
+                        f"Output collision: {paths['json']} is a completion record. Use --name or --out."
+                    )
             record_source = record.get("source") if record else None
             if (
                 isinstance(record_source, dict)

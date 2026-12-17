@@ -65,8 +65,8 @@ audio duration, overruns beyond 30.1 s, or an unknown nonpositive/nonfinite
 audio duration fail the attempt. The diagnostic names the segment (JSON uses
 zero-based indices), cue, or row, its endpoint, the audio duration, and the
 allowance. Source media and previously completed outputs survive failure,
-including a failed `--force` run. Existing verified completion records still
-skip without revalidation.
+including a failed `--force` run. Checking existing outputs for a skip does
+not probe the audio duration or rewrite timestamps.
 
 ### Flags
 
@@ -93,13 +93,19 @@ skip without revalidation.
 | `.txt` / `.tsv` | Plain / tabular (from mlx-whisper) |
 | `.audio.m4a` | Normalized audio, when `--keep-audio` is used |
 | `.complete.json` | Source identity and hashes of the completed artifacts |
-| `.lock` | Persistent file lock for writers sharing this basename |
+| `.lock` | Persistent lock for writers whose output paths can overlap |
 
 **Skip rule:** a matching source and unchanged completed output set are skipped unless `--force`.
+Before publishing or skipping, transcribe checks that TXT, SRT, VTT and TSV carry the
+text of the JSON segments in order. This catches missing captions even when the
+file hashes match an older completion record.
 Older outputs without a completion record, changed files and incomplete sets require `--force`.
 Requesting `--keep-audio` requires that the completed set contains retained audio.
 
 A basename whose completion record names another source is refused, including with `--force`.
+Different basenames can also conflict. For example, `talk.mp4` uses `talk.complete.json` for its completion record.
+`talk.complete.mp4` needs that same path for its transcript. They share a lock,
+and the second recording cannot replace the first recording's file.
 Choose a different `--name` or `--out` directory. Names with path components are rejected.
 Any output or sidecar that aliases the source recording is rejected before it is opened for writing.
 

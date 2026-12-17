@@ -7,7 +7,7 @@ import pytest
 from transcribe import __version__, cli, pipeline
 
 
-@pytest.mark.parametrize("failure", ["json", "schema", "write"])
+@pytest.mark.parametrize("failure", ["json", "nested", "schema", "write"])
 def test_batch_continues_after_expected_failure(tmp_path, monkeypatch, capsys, failure):
     monkeypatch.setattr(pipeline, "require_apple_silicon", lambda: None)
     monkeypatch.setattr(pipeline, "require_bin", lambda name: name)
@@ -30,6 +30,8 @@ def test_batch_continues_after_expected_failure(tmp_path, monkeypatch, capsys, f
         if len(attempted) == 1:
             if failure in {"json", "schema"}:
                 contents["json"] = "{" if failure == "json" else '{"segments": [3]}'
+            elif failure == "nested":
+                contents["json"] = "[" * 2000
         for suffix, text in contents.items():
             (out_dir / base).with_suffix(f".{suffix}").write_text(text)
     monkeypatch.setattr(pipeline, "run_mlx_whisper", run)
@@ -37,8 +39,38 @@ def test_batch_continues_after_expected_failure(tmp_path, monkeypatch, capsys, f
     assert len(attempted) == 2
     captured = capsys.readouterr()
     assert "error:" in captured.err and "first.mp4" in captured.err
+    assert "Traceback" not in captured.err
+    assert not (tmp_path / "first.complete.json").exists()
     assert "done: second.mp4" in captured.out
     assert (tmp_path / "second.md").is_file()
+
+
+def test_shared_lock_cannot_alias_a_batch_input(tmp_path, monkeypatch, capsys):
+    recording = tmp_path / "talk.complete.mp4"
+    lock = tmp_path / "talk.lock"
+    recording.touch()
+    lock.write_bytes(b"original")
+
+    def run(source, **kwargs):
+        assert source == lock.resolve()
+        raise pipeline.TranscribeError("not audio")
+
+    monkeypatch.setattr(cli, "transcribe_file", run)
+    assert cli.main([str(recording), str(lock), "--force"]) == 1
+    assert "aliases the source" in capsys.readouterr().err
+    assert lock.read_bytes() == b"original"
+
+
+def test_batch_does_not_swallow_programming_errors(tmp_path, monkeypatch):
+    source = tmp_path / "talk.mp4"
+    source.touch()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("backend bug")
+
+    monkeypatch.setattr(cli, "transcribe_file", broken)
+    with pytest.raises(RuntimeError, match="backend bug"):
+        cli.main([str(source)])
 
 
 def test_cli_and_build_version_agree(capsys):
