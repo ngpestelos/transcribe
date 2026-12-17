@@ -241,12 +241,19 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
     if contents["txt"].strip() != expected_txt.strip():
         raise TranscribeError("Incomplete TXT output from mlx_whisper")
 
-    def check_text(label: str, payloads: list[list[str]]) -> None:
-        # The subtitle writer escapes arrows. Tabs in TSV become spaces.
-        if len(payloads) != len(texts):
+    # Word-timed subtitles omit empty word lists and preserve literal arrows.
+    # Still require a cue for every segment containing speech.
+    if segments and "words" in segments[0]:
+        caption_texts = [
+            text for text, segment in zip(texts, segments) if text or segment.get("words") != []
+        ]
+    else:
+        caption_texts = [text.replace("-->", "->") for text in texts]
+
+    def check_text(label: str, payloads: list[list[str]], expected_texts: list[str]) -> None:
+        if len(payloads) != len(expected_texts):
             raise TranscribeError(f"Incomplete {label} output from mlx_whisper")
-        for index, (lines, text) in enumerate(zip(payloads, texts), 1):
-            expected = text if label == "TSV" else text.replace("-->", "->")
+        for index, (lines, expected) in enumerate(zip(payloads, expected_texts), 1):
             if " ".join(lines).split() != expected.split():
                 raise TranscribeError(f"Incomplete {label} text at segment {index} from mlx_whisper")
 
@@ -307,7 +314,7 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
                 block_lines[offset] = f"{start_str} --> {format_caption_time(clamped, end_str, sep)}"
                 blocks[block_idx] = "\n".join(block_lines)
                 clamped_any = True
-        check_text(label, payloads)
+        check_text(label, payloads, caption_texts)
         if not clamped_any:
             return None
         return "\n\n".join(blocks) + "\n"
@@ -354,7 +361,7 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
         if clamped is not None:
             raw_tsv_lines[row_index - 1] = f"{start_ms}\t{round(clamped * 1000)}\t{text}"
             tsv_clamped = True
-    check_text("TSV", tsv_payloads)
+    check_text("TSV", tsv_payloads, texts)
     if tsv_clamped:
         paths["tsv"].write_text("\n".join(raw_tsv_lines) + "\n", encoding="utf-8")
 
@@ -506,7 +513,12 @@ def run_mlx_whisper(
         ]
     )
     if initial_prompt:
-        cmd.extend(["--initial-prompt", initial_prompt])
+        # Whisper uses word timing to skip likely prompt echoes during silence.
+        cmd.extend([
+            "--initial-prompt", initial_prompt,
+            "--word-timestamps", "True",
+            "--hallucination-silence-threshold", "2",
+        ])
 
     try:
         subprocess.run(cmd, check=True)

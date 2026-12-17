@@ -53,6 +53,12 @@ transcribe lecture.mp4 --force
 transcribe part1.mp4 part2.mp4 -o ./out
 ```
 
+With a nonempty `--prompt`, Whisper uses word timestamps and a two-second
+silence threshold to skip likely hallucinations. This can reduce repeated
+prompt words during a quiet opening. It can also change subtitle timing and
+increase processing time. To compare with an existing transcript, choose a
+new `--out` directory.
+
 Generated JSON segments and SRT, VTT, and TSV endpoints are checked against
 `ffprobe`'s duration of the normalized audio sent to Whisper before outputs are
 published. A fixed 100 ms allowance permits small codec/timestamp rounding

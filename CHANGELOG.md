@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reduce repeated prompt words during opening silence by enabling Whisper's silence filter for nonempty `--prompt` values (#20).
 - Reject incomplete transcripts before publishing or skipping, even when an older completion record matches the files (#9).
 - Prevent `--force` and concurrent runs from replacing another recording's transcript with a completion record or vice versa (#10).
 - Report symlink loops per recording and continue with the remaining files in the batch (#12).
