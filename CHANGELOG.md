@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 20261218
+
 ### Changed
 
-- Clamp final-segment 30-second Whisper window overshoots (when `start <= duration + 0.1s` and `end <= duration + 30.1s`) to the normalized audio duration across JSON, SRT, VTT, TSV, and Markdown; keep rejecting non-final, late-start, and >30.1 s overruns.
+- Clamp final-segment 30-second Whisper window overshoots (when `start <= duration + 0.1s` and `end <= duration + 30.1s`) to the normalized audio duration across JSON, SRT, VTT, TSV, and Markdown; keep rejecting non-final, late-start, and >30.1 s overruns (#21).
 
 ## [0.1.5] - 20261205
 
@@ -70,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-file invocation: `transcribe a.mp4 b.mp4`.
 - Install via `uv tool install` / editable install; console script entry point `transcribe`.
 
-[Unreleased]: https://github.com/ngpestelos/transcribe/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/ngpestelos/transcribe/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.6
 [0.1.5]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.5
 [0.1.4]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.4
 [0.1.3]: https://github.com/ngpestelos/transcribe/releases/tag/v0.1.3
