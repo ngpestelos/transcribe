@@ -112,7 +112,7 @@ def read_completion(path: Path) -> dict | None:
         return None
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeError):
+    except (ValueError, RecursionError):
         return None
     return record if isinstance(record, dict) else None
 
@@ -206,7 +206,7 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
 
     try:
         data = json.loads(contents["json"])
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise TranscriptValidationError(f"Invalid JSON from mlx_whisper: {exc}") from exc
     validate_transcript(data)
     def check_endpoint(start: float, endpoint: float, label: str, *, is_last: bool) -> float | None:

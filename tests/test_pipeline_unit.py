@@ -243,6 +243,21 @@ def test_symlink_loop_does_not_abort_batch(tmp_path, backend, capsys, bad_output
     assert outputs_exist(tmp_path, "talk")
 
 
+def test_deeply_nested_completion_does_not_abort_batch(tmp_path, backend, capsys):
+    from transcribe import cli
+
+    bad = source_file(tmp_path, "bad.mp4")
+    good = source_file(tmp_path)
+    marker = tmp_path / "bad.complete.json"
+    marker.write_text("[" * 2000)
+    assert cli.main([str(bad), str(good)]) == 1
+    captured = capsys.readouterr()
+    assert "bad.mp4" in captured.err and "--force" in captured.err
+    assert marker.read_text() == "[" * 2000
+    assert "done: talk.mp4" in captured.out
+    assert outputs_exist(tmp_path, "talk")
+
+
 def test_failed_forced_rerun_preserves_completed_outputs(tmp_path, backend, monkeypatch):
     source = source_file(tmp_path)
     dest = tmp_path / "out"
