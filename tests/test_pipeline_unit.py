@@ -14,6 +14,26 @@ from transcribe.pipeline import (
 )
 
 
+@pytest.mark.parametrize("prompt", [None, "", "Lecture: ergodicity economics."])
+def test_prompt_enables_silence_filter_with_word_timing(tmp_path, monkeypatch, prompt):
+    monkeypatch.setattr(pipeline, "resolve_mlx_whisper", lambda: ["mlx_whisper"])
+    calls = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
+    pipeline.run_mlx_whisper(
+        tmp_path / "audio.m4a", out_dir=tmp_path, base="result",
+        model=pipeline.DEFAULT_MODEL, language="en", initial_prompt=prompt,
+    )
+    cmd, = calls
+    if prompt:
+        assert cmd[cmd.index("--initial-prompt") + 1] == prompt
+        assert cmd[cmd.index("--word-timestamps") + 1] == "True"
+        assert cmd[cmd.index("--hallucination-silence-threshold") + 1] == "2"
+    else:
+        assert "--initial-prompt" not in cmd
+        assert "--word-timestamps" not in cmd
+        assert "--hallucination-silence-threshold" not in cmd
+
+
 def test_resolve_base():
     assert resolve_base(Path("/tmp/Foo Bar.mp4"), None) == "Foo Bar"
     assert resolve_base(Path("/tmp/Foo Bar.mp4"), "custom") == "custom"
@@ -426,6 +446,40 @@ def test_invalid_backend_formats_fail_before_publication(tmp_path, backend, monk
     with pytest.raises(TranscribeError):
         pipeline.transcribe_file(source)
     assert not (tmp_path / "talk.md").exists()
+
+
+def test_word_timed_captions_omit_only_empty_segments(tmp_path):
+    segments = [
+        {"start": 0, "end": 0, "text": "", "words": []},
+        {"start": 1, "end": 2, "text": " A --> B",
+         "words": [{"start": 1, "end": 2, "word": " A --> B"}]},
+    ]
+    contents = {
+        "json": json.dumps({"segments": segments}), "txt": "\nA --> B\n",
+        "tsv": "start\tend\ttext\n0\t0\t\n1000\t2000\tA --> B\n",
+        "srt": "1\n00:00:01,000 --> 00:00:02,000\nA --> B\n\n",
+        "vtt": "WEBVTT\n\n00:01.000 --> 00:02.000\nA --> B\n\n",
+    }
+    for suffix, text in contents.items():
+        (tmp_path / f"result.{suffix}").write_text(text)
+    vtt = tmp_path / "result.vtt"
+    with pytest.raises(TranscribeError, match="Incomplete VTT"):
+        pipeline.validate_backend_outputs(tmp_path, None)
+    assert vtt.read_text() == contents["vtt"]
+    pipeline.validate_backend_outputs(tmp_path, 2.0)
+    assert vtt.read_text().splitlines() == [
+        "WEBVTT", "", "00:01.000 --> 00:02.000", "A --&gt; B",
+    ]
+    for suffix in ("srt", "json", "txt", "tsv"):
+        assert (tmp_path / f"result.{suffix}").read_text() == contents[suffix]
+    pipeline.validate_backend_outputs(tmp_path, None)
+
+    segments[1]["words"] = []
+    (tmp_path / "result.json").write_text(json.dumps({"segments": segments}))
+    (tmp_path / "result.srt").write_text("")
+    (tmp_path / "result.vtt").write_text("WEBVTT\n\n")
+    with pytest.raises(TranscribeError, match="Incomplete SRT"):
+        pipeline.validate_backend_outputs(tmp_path, 2.0)
 
 
 def test_empty_text_segments_remain_valid_silence(tmp_path, backend, monkeypatch):
