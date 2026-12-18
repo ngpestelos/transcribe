@@ -462,7 +462,17 @@ def test_word_timed_captions_omit_only_empty_segments(tmp_path):
     }
     for suffix, text in contents.items():
         (tmp_path / f"result.{suffix}").write_text(text)
+    vtt = tmp_path / "result.vtt"
+    with pytest.raises(TranscribeError, match="Incomplete VTT"):
+        pipeline.validate_backend_outputs(tmp_path, None)
+    assert vtt.read_text() == contents["vtt"]
     pipeline.validate_backend_outputs(tmp_path, 2.0)
+    assert vtt.read_text().splitlines() == [
+        "WEBVTT", "", "00:01.000 --> 00:02.000", "A --&gt; B",
+    ]
+    for suffix in ("srt", "json", "txt", "tsv"):
+        assert (tmp_path / f"result.{suffix}").read_text() == contents[suffix]
+    pipeline.validate_backend_outputs(tmp_path, None)
 
     segments[1]["words"] = []
     (tmp_path / "result.json").write_text(json.dumps({"segments": segments}))

@@ -195,7 +195,7 @@ def probe_audio_duration(audio: Path) -> float:
 
 
 def validate_backend_outputs(stage: Path, duration: float | None, *, base: str = "result") -> None:
-    """Check segment coverage. Only fresh, staged files get timing corrections."""
+    """Check segment coverage. Only fresh, staged files get caption or timing corrections."""
     paths = artifact_paths(stage, base)
     contents = {}
     for suffix in ("json", "srt", "vtt", "txt", "tsv"):
@@ -280,6 +280,7 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
         blocks = re.split(r"\n\s*\n", content.strip())
         cues: list[tuple[int, int, str, str, int, int]] = []
         payloads: list[list[str]] = []
+        changed = False
         for block_idx, block in enumerate(blocks):
             if not block:
                 continue
@@ -302,8 +303,12 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
                 lines = lines[offset + 1:]
             # Paragraphs inside multiline speech continue the preceding cue.
             payloads[-1].extend(lines)
+            # WebVTT treats a literal arrow as a cue boundary even in speech.
+            if label == "VTT" and duration is not None and any("-->" in line for line in lines):
+                timing = [block.splitlines()[0]] if new_cue else []
+                blocks[block_idx] = "\n".join(timing + [line.replace("-->", "--&gt;") for line in lines])
+                changed = True
         sep = "," if indexed else "."
-        clamped_any = False
         for cue_num, (block_idx, offset, start_str, end_str, start_ms, end_ms) in enumerate(cues, start=1):
             clamped = check_endpoint(
                 start_ms / 1000, end_ms / 1000, f"{label} cue {cue_num}",
@@ -313,9 +318,12 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
                 block_lines = blocks[block_idx].splitlines()
                 block_lines[offset] = f"{start_str} --> {format_caption_time(clamped, end_str, sep)}"
                 blocks[block_idx] = "\n".join(block_lines)
-                clamped_any = True
-        check_text(label, payloads, caption_texts)
-        if not clamped_any:
+                changed = True
+        expected = caption_texts
+        if label == "VTT" and duration is None:
+            expected = [text.replace("-->", "--&gt;") for text in caption_texts]
+        check_text(label, payloads, expected)
+        if not changed:
             return None
         return "\n\n".join(blocks) + "\n"
 
@@ -325,9 +333,9 @@ def validate_backend_outputs(stage: Path, duration: float | None, *, base: str =
     vtt = contents["vtt"].splitlines()
     if not vtt or vtt[0].strip() != "WEBVTT":
         raise TranscribeError("Invalid VTT output from mlx_whisper")
-    clamped_vtt = captions("\n".join(vtt[1:]), indexed=False, label="VTT")
-    if clamped_vtt is not None:
-        paths["vtt"].write_text(f"{vtt[0]}\n\n{clamped_vtt}", encoding="utf-8")
+    corrected_vtt = captions("\n".join(vtt[1:]), indexed=False, label="VTT")
+    if corrected_vtt is not None:
+        paths["vtt"].write_text(f"{vtt[0]}\n\n{corrected_vtt}", encoding="utf-8")
     # mlx-whisper prints literal text, rather than CSV-escaped fields.
     raw_tsv_lines = contents["tsv"].splitlines()
     rows = [line.split("\t", 2) for line in raw_tsv_lines]
